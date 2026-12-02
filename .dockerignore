@@ -6,3 +6,6 @@ workspace
 *.test
 qa
 qa-data
+apps/*/node_modules
+apps/*/.next
+**/.env*

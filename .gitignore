@@ -5,3 +5,7 @@ workspace/
 *.test
 
 qa-data/
+
+# Local environment files (secrets)
+.env*
+!.env.example

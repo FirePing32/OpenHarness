@@ -1,34 +1,90 @@
-# Production stack (Coolify's Docker Compose build pack, or any reverse proxy).
-# The port is only exposed to the proxy's network, never published on the
-# host, so all traffic arrives through HTTPS and X-Forwarded-For can be trusted.
+# OpenHarness stack on Coolify (Docker Compose build pack), single-server phase.
 #
-# Running locally? Publish the port with the local override:
-#   docker compose -f docker-compose.yml -f docker-compose.local.yml up --build
+#   migrate  one-shot: applies DB migrations (Neon) before anything starts
+#   api      Go control-plane API            (internal, :8080)
+#   builder  the original Go agent builder   (internal, :7070)
+#   web      Next.js front door              (domain → port 3000)
+#
+# Only `web` gets a domain in Coolify. Ports are `expose`d to the compose
+# network, never published on the host, so all traffic arrives through
+# Coolify's HTTPS proxy. Running locally? See docker-compose.local.yml.
 services:
-  openharness:
+  migrate:
+    build:
+      context: apps/web
+      target: migrator
+    environment:
+      # Neon's direct (unpooled) connection string; migrations avoid the pooler.
+      # Required: when empty, migrate exits non-zero and nothing after it starts.
+      DATABASE_URL_UNPOOLED: ${DATABASE_URL_UNPOOLED:-}
+    restart: "no"
+    deploy:
+      resources:
+        limits:
+          cpus: "0.5"
+          memory: 256m
+
+  api:
+    build:
+      context: .
+      dockerfile: services/api/Dockerfile
+    expose:
+      - "8080"
+    environment:
+      # Neon's pooled connection string.
+      DATABASE_URL: ${DATABASE_URL:-}
+    depends_on:
+      migrate:
+        condition: service_completed_successfully
+    restart: unless-stopped
+    deploy:
+      resources:
+        limits:
+          cpus: "0.5"
+          memory: 256m
+
+  builder:
     build: .
     expose:
       - "7070"
     environment:
       OPENHARNESS_PUBLIC: "1"
       OPENHARNESS_TRUST_PROXY: "1"
-      # One compile at a time suits a 2-CPU server; raise on bigger machines.
       OPENHARNESS_BUILD_CONCURRENCY: "1"
-      # Optional, set in Coolify's Environment Variables (empty = off):
-      #   Google Analytics 4 Measurement ID, e.g. G-XXXXXXXXXX
       OPENHARNESS_GA_ID: ${OPENHARNESS_GA_ID:-}
-      #   Absolute site URL for link previews (otherwise taken from the proxy)
       OPENHARNESS_PUBLIC_URL: ${OPENHARNESS_PUBLIC_URL:-}
     volumes:
       - openharness-data:/data
     restart: unless-stopped
-    # Sized for a 2 vCPU / 4 GB server shared with Coolify (~1-1.5 GB).
-    # The CPU limit must not exceed the host's CPU count or the container won't start.
     deploy:
       resources:
         limits:
-          cpus: "1.5"
-          memory: 2560m
+          cpus: "1.2"
+          memory: 2g
+
+  web:
+    build:
+      context: apps/web
+      target: runner
+    expose:
+      - "3000"
+    environment:
+      API_INTERNAL_URL: http://api:8080
+      # Absolute URL for link previews, e.g. https://app.staging.openharness.tech
+      SITE_URL: ${SITE_URL:-}
+      OPENHARNESS_GA_ID: ${OPENHARNESS_GA_ID:-}
+      GIT_COMMIT: ${SOURCE_COMMIT:-unknown}
+    depends_on:
+      api:
+        condition: service_started
+      builder:
+        condition: service_started
+    restart: unless-stopped
+    deploy:
+      resources:
+        limits:
+          cpus: "0.8"
+          memory: 512m
 
 volumes:
   openharness-data:

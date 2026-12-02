@@ -6,6 +6,7 @@ Build an AI agent by customizing **every component of its harness**: model, prom
 
 - Research behind the design: [docs/RESEARCH.md](docs/RESEARCH.md)
 - Public deployment (Coolify / Docker): [docs/DEPLOY.md](docs/DEPLOY.md)
+- Threat model: [docs/THREAT_MODEL.md](docs/THREAT_MODEL.md)
 
 ## Run the builder locally
 
@@ -76,6 +77,8 @@ On macOS, a downloaded binary may need `xattr -d com.apple.quarantine ./my-agent
 | `builder/` | Cross-compiles a spec into a binary from the embedded runtime source |
 | `cmd/openharness/` | The builder web server (local and public mode) |
 | `web/` | Builder UI: plain HTML/CSS/JS, embedded into the server binary |
+| `apps/web/` | Next.js front door (landing, status; proxies `/build` to the builder), Drizzle schema and migrations |
+| `services/api/` | Go control-plane API (own module): health, readiness, status; grows into auth, orgs and saved harnesses |
 
 ```bash
 go test ./...              # unit tests
@@ -86,4 +89,7 @@ CI (`.github/workflows/ci.yml`) runs on every push and pull request:
 - **Lint & unit tests:** gofmt, vet, race-enabled tests, UI/QA syntax, and a check that the QA set is regenerated.
 - **Cross-compile:** both binaries for all six targets.
 - **End-to-end:** `qa/ci_smoke.py`.
+- **Web:** lint, typecheck, migration drift check, production build, `npm audit`.
+- **API:** migrations applied twice against Postgres, then vet and race tests including a real-database test.
+- **Stack:** the full Compose stack with a throwaway Postgres; checks the status page, the `/build` bridge and the CSP.
 - **Docker:** builds the production image and runs it in public mode. Then, through the live API, it exports a distroless agent bundle and a Debian one, builds both images, and checks they come up healthy and serve `/v1/models`.

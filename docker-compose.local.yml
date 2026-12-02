@@ -1,9 +1,35 @@
-# Local override: publish the builder on http://localhost:7070.
-# With no proxy in front, client IPs come from the connection, not headers.
+# Local override: a throwaway Postgres instead of Neon, and the web app on
+# http://localhost:3000. With no proxy in front, client IPs come from the
+# connection rather than headers.
 #   docker compose -f docker-compose.yml -f docker-compose.local.yml up --build
 services:
-  openharness:
-    ports:
-      - "127.0.0.1:7070:7070"
+  db:
+    image: postgres:16-alpine
+    environment:
+      POSTGRES_USER: openharness
+      POSTGRES_PASSWORD: openharness
+      POSTGRES_DB: openharness
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U openharness"]
+      interval: 2s
+      timeout: 3s
+      retries: 30
+
+  migrate:
+    environment:
+      DATABASE_URL_UNPOOLED: postgres://openharness:openharness@db:5432/openharness
+    depends_on:
+      db:
+        condition: service_healthy
+
+  api:
+    environment:
+      DATABASE_URL: postgres://openharness:openharness@db:5432/openharness
+
+  builder:
     environment:
       OPENHARNESS_TRUST_PROXY: "0"
+
+  web:
+    ports:
+      - "127.0.0.1:3000:3000"

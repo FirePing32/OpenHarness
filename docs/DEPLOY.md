@@ -1,47 +1,88 @@
-# Deploying OpenHarness publicly (Coolify)
+# Deploying OpenHarness (Coolify, single server)
 
-OpenHarness deploys as **one container**. The builder UI is compiled into the Go binary, and the same process serves the UI, the API, the test previews and the binary builds. The image keeps the Go toolchain because every download is a fresh cross-compile.
+OpenHarness runs as one Docker Compose stack on a single Coolify server (the production plan's single-server phase). Next.js is the front door; the original Go builder keeps serving the agent builder behind it until its React port lands.
 
 ```
-Internet ─▶ Coolify proxy (Traefik, HTTPS) ─▶ openharness container :7070
-                                               ├─ /               builder UI
-                                               ├─ /api/*          catalog, validate, preview, build
-                                               ├─ /preview/{id}/  sandboxed test agents
-                                               └─ /data           volume: Go build cache
+Internet ─▶ Cloudflare (optional) ─▶ Coolify proxy (Traefik, HTTPS) ─▶ web :3000 (Next.js)
+                                                                       ├─ /, /status       Next.js pages (nonce CSP)
+                                                                       ├─ server code ───▶ api :8080 (Go) ───▶ Neon Postgres
+                                                                       └─ /build and everything else ─▶ builder :7070 (Go)
+migrate (one-shot) ─▶ applies ./apps/web/drizzle migrations before api starts
 ```
+
+| Service | What | Port | Memory limit |
+|---|---|---|---|
+| `migrate` | Applies database migrations, then exits | none | 256 MB |
+| `api` | Go control-plane API (`services/api`); internal only | 8080 | 256 MB |
+| `builder` | The original Go builder (`cmd/openharness`): builder UI, previews, binary builds | 7070 | 2 GB |
+| `web` | Next.js app (`apps/web`); the only service with a domain | 3000 | 512 MB |
 
 ## Server size
 
-- **Minimum:** 2 vCPU / 4 GB.
-  - `docker-compose.yml` is tuned for this: the builder gets 1.5 CPUs and 2.5 GB, leaving room for Coolify's own services.
-  - Builds run one at a time (`OPENHARNESS_BUILD_CONCURRENCY=1`). A warm build takes 1–3s.
-  - Add **2–4 GB of swap**. The one-off image build compiles six targets and can spike past free RAM on a 4 GB host:
-    ```bash
-    sudo fallocate -l 4G /swapfile && sudo chmod 600 /swapfile && sudo mkswap /swapfile && sudo swapon /swapfile
-    echo '/swapfile none swap sw 0 0' | sudo tee -a /etc/fstab
-    ```
-- **Comfortable:** 4 vCPU / 8 GB.
-  - Raise `cpus` to `3`, `memory` to `6g` and `OPENHARNESS_BUILD_CONCURRENCY` to `2`.
-  - **The CPU limit must never exceed the host's CPU count**, or Docker refuses to start the container.
-- **Disk:** about 1 GB for the build cache (≈600 MB once all six targets are warm), plus the image (~1.5 GB, since it includes the Go toolchain).
+- **Today:** 2 vCPU / 4 GB with **4 GB of swap** runs the whole stack for an alpha or early beta. Idle use is about 1.6–2 GB including Coolify; a build overlapping several previews leans on swap.
+  ```bash
+  sudo fallocate -l 4G /swapfile && sudo chmod 600 /swapfile && sudo mkswap /swapfile && sudo swapon /swapfile
+  echo '/swapfile none swap sw 0 0' | sudo tee -a /etc/fstab
+  ```
+- **Resize to 4 vCPU / 8 GB** before a public beta, or when swap stays above 1 GB, p95 latency passes 300 ms, or builds queue for more than 30 s. Then raise the builder to `cpus: "3"`, `memory: 4g` and `OPENHARNESS_BUILD_CONCURRENCY: "2"`.
+- **CPU limits must never add up past what one service could use alone on the host:** a single limit above the host's CPU count stops Docker from starting that container.
+- **Disk:** about 1 GB for the build cache (≈600 MB once all six targets are warm), plus images (~1.5 GB for the builder, which carries the Go toolchain; ~250 MB for web).
+
+## Database (Neon)
+
+1. Create a project at [neon.tech](https://neon.tech) (free tier), in the region closest to your server.
+2. From **Connection details**, copy two strings:
+   - the **pooled** connection string (host contains `-pooler`) → `DATABASE_URL`
+   - the **direct** connection string (pooling off) → `DATABASE_URL_UNPOOLED`
+3. Paste them only into Coolify's environment variables (below). They are secrets: never commit them or send them anywhere else.
+
+Migrations live in `apps/web/drizzle` (generated from `apps/web/src/db/schema.ts` with `npm run db:generate`). The `migrate` service applies them on every deploy; if it fails, `api` and `web` do not start and the deploy is marked failed, leaving the previous containers running.
 
 ## Coolify setup
 
-1. Install Coolify on the VPS:
-   ```bash
-   curl -fsSL https://cdn.coollabs.io/coolify/install.sh | sudo bash
-   ```
-2. Add a DNS **A record** for your domain (e.g. `harness.example.com`) pointing at the VPS.
-3. In Coolify, create a **new resource from your Git repository**. Then set:
-   - **Build pack:** `Dockerfile` or `Docker Compose` (`docker-compose.yml`). Not Nixpacks: the toolchain must stay in the image. With Docker Compose, add the domain to the `openharness` service with port `7070`. The compose file only `expose`s the port, so the app is reachable solely through Coolify's HTTPS proxy.
-   - **Port:** `7070`
-   - **Domain:** `https://harness.example.com`
-   - **Persistent storage:** a volume mounted at **`/data`**
-   - **Health check path:** `/healthz`
-   - **Resource limits:** with the Docker Compose build pack they come from `docker-compose.yml` (see Server size). With the Dockerfile build pack, set them in the Resource Limits tab
-4. **Deploy.** With the GitHub App connected, every push to the main branch redeploys.
+1. **DNS:** add an A record for each domain, pointing at the server: `app.staging.openharness.tech` (and the existing `openharness.prakhargurunani.com`).
+2. **Resource:** Docker Compose build pack, `docker-compose.yml`, branch `main`. After pulling a new version of the compose file, click **Reload Compose File**.
+3. **Domains:** only on the **`web`** service, port **3000**: `https://app.staging.openharness.tech:3000` and `https://openharness.prakhargurunani.com:3000` (the port is the container port; visitors use plain HTTPS). Remove any domain still attached to the old `openharness` service.
+4. **Environment variables** (Coolify lists them after the compose file is loaded):
 
-The image already sets everything needed, so no environment variables are required. You can override these:
+   | Variable | Value | Secret |
+   |---|---|---|
+   | `DATABASE_URL` | Neon pooled connection string | yes |
+   | `DATABASE_URL_UNPOOLED` | Neon direct connection string | yes |
+   | `SITE_URL` | `https://app.staging.openharness.tech` | no |
+   | `OPENHARNESS_GA_ID` | your GA4 Measurement ID, or empty | no |
+
+   Enable **"Include Source Commit in Build"** so `SOURCE_COMMIT` reaches the status page.
+5. **Volume:** `openharness-data` is created from the compose file and mounted at `/data` in `builder` (Go build cache).
+6. **Deploy**, then check `https://app.staging.openharness.tech/status`: Web app, Control-plane API and Database should all read **Operational**, with `1 migrations`.
+
+Health checks come from the Dockerfiles: `web` → `/healthz`, `api` → `/healthz` (liveness; `/readyz` also checks the database), `builder` → `/healthz`.
+
+## Running the stack locally
+
+```bash
+docker compose -f docker-compose.yml -f docker-compose.local.yml up --build   # http://localhost:3000
+```
+
+The local override adds a throwaway Postgres in place of Neon. CI runs exactly this and checks the status page, the builder bridge and the security headers.
+
+Without Docker, run the three services directly:
+
+```bash
+go run ./cmd/openharness --addr 127.0.0.1:7070
+```
+
+```bash
+(cd services/api && PORT=8080 DATABASE_URL=postgres://… go run .)
+```
+
+```bash
+(cd apps/web && BUILDER_INTERNAL_URL=http://127.0.0.1:7070 API_INTERNAL_URL=http://127.0.0.1:8080 npm run dev)
+```
+
+### Builder service settings
+
+The `builder` image already sets everything it needs; `docker-compose.yml` passes these through:
 
 | Variable | Default in image | Meaning |
 |---|---|---|
@@ -72,19 +113,13 @@ Previews run a stranger's spec on your server, so public mode applies these rule
 - For stronger isolation, run each preview in its own microVM (e.g. Fly Machines or Firecracker) and keep the builder as the router.
 - Container-level limits (Coolify resource limits, a non-root user, which the image already uses) are your second line of defense.
 
-## Running the image elsewhere
+## Running elsewhere
 
-```bash
-docker compose -f docker-compose.yml -f docker-compose.local.yml up --build   # http://localhost:7070
-```
-
-The base `docker-compose.yml` publishes no host port, which is right behind a proxy. `docker-compose.local.yml` adds `127.0.0.1:7070` for local use and stops trusting `X-Forwarded-For`.
-
-Any Docker host works the same way: Render, Railway, Fly.io or a plain VPS. Mount a volume at `/data` and route HTTPS to port 7070. Serverless platforms (Vercel, Cloudflare Workers) don't fit: there is no Go toolchain at runtime, executions are time-limited, and previews need a long-lived process.
+Any Docker host that runs Compose works the same way (a plain VPS, Render, Railway): route HTTPS to `web` on port 3000, mount a volume at `/data` for `builder`, and set the variables above. Serverless platforms (Vercel, Cloudflare Workers) don't fit the builder: it needs a Go toolchain at runtime, long-lived previews and multi-second builds.
 
 ## Analytics
 
-Google Analytics 4 is opt-in:
+Google Analytics 4 is opt-in. `OPENHARNESS_GA_ID` is passed to both `web` (landing and status pages) and `builder` (the builder at `/build`):
 
 1. In Google Analytics, go to **Admin → Create → Property**. Then **Data streams → Web**, enter your domain, and copy the **Measurement ID** (`G-…`).
 2. In Coolify, add the environment variable `OPENHARNESS_GA_ID=G-…` to the resource and redeploy.

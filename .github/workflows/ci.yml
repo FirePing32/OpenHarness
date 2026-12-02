@@ -88,6 +88,71 @@ jobs:
           path: /tmp/oh-smoke-*
           if-no-files-found: ignore
 
+  web:
+    name: Web app (Next.js)
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    defaults:
+      run:
+        working-directory: apps/web
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: apps/web/package-lock.json
+      - run: npm ci
+      - run: npm run lint
+      - run: npm run typecheck
+      - name: Migrations match the schema
+        run: |
+          npx drizzle-kit generate --name ci-drift-check
+          git diff --exit-code --stat -- drizzle && test -z "$(git status --porcelain -- drizzle)" \
+            || { echo "::error::src/db/schema.ts changed without a migration. Run 'npm run db:generate' and commit ./drizzle."; exit 1; }
+      - run: npm run build
+      - name: npm audit (production dependencies)
+        run: npm audit --omit=dev --audit-level=high
+
+  api:
+    name: Control-plane API (Go + Postgres)
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    services:
+      postgres:
+        image: postgres:16-alpine
+        env:
+          POSTGRES_USER: openharness
+          POSTGRES_PASSWORD: openharness
+          POSTGRES_DB: openharness
+        ports: ["5432:5432"]
+        options: >-
+          --health-cmd "pg_isready -U openharness" --health-interval 2s --health-timeout 3s --health-retries 30
+    env:
+      PG_URL: postgres://openharness:openharness@localhost:5432/openharness
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: services/api/go.mod
+          cache-dependency-path: services/api/go.sum
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: apps/web/package-lock.json
+      - name: Apply migrations (twice, to prove they are idempotent)
+        working-directory: apps/web
+        run: |
+          npm ci
+          DATABASE_URL_UNPOOLED=$PG_URL node scripts/migrate.mjs
+          DATABASE_URL_UNPOOLED=$PG_URL node scripts/migrate.mjs
+      - name: go vet and test (race detector, real database)
+        working-directory: services/api
+        run: |
+          go vet ./...
+          TEST_DATABASE_URL=$PG_URL go test -race -count=1 -v ./... 2>&1 | tail -30
+
   docker:
     name: Docker image & exported bundles
     runs-on: ubuntu-latest
@@ -159,3 +224,31 @@ jobs:
         if: always()
         run: |
           for c in $(docker ps -aq); do echo "::group::$(docker inspect -f '{{.Name}}' $c)"; docker logs "$c" 2>&1 | tail -50; echo "::endgroup::"; done
+
+  stack:
+    name: Full stack (compose, Phase 0 gate)
+    runs-on: ubuntu-latest
+    needs: [web, api]
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build and start migrate, api, builder and web against a throwaway Postgres
+        run: docker compose -f docker-compose.yml -f docker-compose.local.yml up -d --build --wait --wait-timeout 600
+      - name: Phase 0 gate checks
+        run: |
+          set -euo pipefail
+          curl -fsS localhost:3000/healthz
+          status=$(curl -fsS localhost:3000/status)
+          echo "$status" | grep -q "Operational" || { echo "::error::status page not operational"; exit 1; }
+          # Web, API and database all operational; the baseline migration is applied.
+          [ "$(echo "$status" | grep -o 'Operational' | wc -l)" -ge 3 ] || { echo "::error::a component is down"; echo "$status" | sed 's/<[^>]*>/ /g' | tr -s ' ' | head -c 600; exit 1; }
+          echo "$status" | grep -q "1 migrations" || { echo "::error::baseline migration not applied"; exit 1; }
+          # The legacy builder is reachable through the Next.js front door.
+          curl -fsS localhost:3000/build | grep -q "OpenHarness Builder"
+          curl -fsS localhost:3000/api/catalog | jq -e '.public == true'
+          # Security headers: nonce CSP on Next pages.
+          curl -fsSI localhost:3000/ | grep -i "content-security-policy: .*nonce-"
+      - name: Container logs
+        if: always()
+        run: docker compose -f docker-compose.yml -f docker-compose.local.yml logs --tail 80
+
